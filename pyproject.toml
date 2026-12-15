@@ -87,7 +87,7 @@ docs = [
     "sphinx-immaterial>=0.11.0",
     "sphinx-autobuild<=2021.3.14",
     "sphinx-copybutton<=0.5.2",
-    "pygments<=2.17.2",
+    "pygments<=2.21.0",
     "sphinx-llms-txt==0.7.1",
 ]
 
