@@ -54,14 +54,12 @@ class TCPAbridged(TCP):
 
         length = len(data) // 4
 
-        await super().send(
-            (
-                bytes([length])
-                if length <= 126
-                else b"\x7f" + length.to_bytes(3, "little")
-            )
-            + data,
+        header = (
+            bytes([length])
+            if length <= 126
+            else b"\x7f" + length.to_bytes(3, "little")
         )
+        await super().send_parts(header, data)
 
     async def recv(self, length: int = 0) -> bytes | None:
         length = await super().recv(1)

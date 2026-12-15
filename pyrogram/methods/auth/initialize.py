@@ -67,10 +67,19 @@ class Initialize:
                 self.media_pool_reaper_task = self.loop.create_task(
                     self.media_pool_reaper()
                 )
+
+            if self._storage_saver_task is None:
+                self._storage_saver_task = self.loop.create_task(
+                    self._storage_saver()
+                )
         except BaseException:
             # ``is_initialized`` is still false, so terminate() would refuse to
             # clean up whatever partially started. Roll it back here.
-            for name in ("updates_watchdog_task", "media_pool_reaper_task"):
+            for name in (
+                "updates_watchdog_task",
+                "media_pool_reaper_task",
+                "_storage_saver_task",
+            ):
                 task = getattr(self, name)
 
                 if task is not None:

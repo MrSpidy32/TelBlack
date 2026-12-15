@@ -299,6 +299,9 @@ class Client(Methods):
 
     # Interval of seconds in which the updates watchdog will kick in
     UPDATES_WATCHDOG_INTERVAL = 10 * 60
+    # Periodic SQLite commit interval (Kurigram #590) so cached peers and update
+    # states survive abrupt crashes without waiting for client shutdown.
+    STORAGE_SAVE_INTERVAL = 20
 
     # Raised from 1 (PyroTGFork default) to 16 to match wzgram's throughput
     # model. One concurrent transmission left the media session pool idle
@@ -309,14 +312,17 @@ class Client(Methods):
     # 8 x 1 MiB @50ms ≈ 160 MiB/s, @80ms ≈ 100 MiB/s. Bounded globally
     # by the process download budget (streaming.py).
     DOWNLOAD_POOL_SIZE = int(
-        os.environ.get("PYROBLACK_DOWNLOAD_POOL_SIZE", 8)
+        os.environ.get("PYROBLACK_DOWNLOAD_POOL_SIZE", 12)
+    )
+    DOWNLOAD_WORKERS_PER_SESSION = int(
+        os.environ.get("PYROBLACK_DOWNLOAD_WORKERS_PER_SESSION", 1)
     )
     MAX_CACHE_SIZE = 10000
 
     # Media-session pool ceiling shared by concurrent uploads on one DC
     # (wzgram parity). Each pool session drives a dedicated TCP connection —
     # connection count is what lifts upload throughput past per-link shaping.
-    MEDIA_POOL_CAP = 16
+    MEDIA_POOL_CAP = 24
 
     # Idle pooled media sessions are reaped after this many seconds without
     # use (uploads recreate them on demand). Keeps a quiet client from holding
@@ -327,8 +333,8 @@ class Client(Methods):
     MEDIA_SESSION_REAP_INTERVAL = 60
 
     # Client-wide cap on queued-but-unsent upload parts (512 KiB each →
-    # 64 slots ≈ 32 MiB max in flight across all concurrent uploads).
-    MAX_READ_AHEAD_CHUNKS = int(os.environ.get("PYROBLACK_MAX_READ_AHEAD", 64))
+    # 128 slots ≈ 64 MiB max in flight across all concurrent uploads).
+    MAX_READ_AHEAD_CHUNKS = int(os.environ.get("PYROBLACK_MAX_READ_AHEAD", 128))
 
     # pyroblack <= 2.7.6 named these MAX_MESSAGE_CACHE_SIZE / MAX_DOWNLOAD_WORKERS
     # and applications read them to size their own pools. Kept as aliases of the
@@ -504,6 +510,7 @@ class Client(Methods):
         # uploads must collectively respect Telegram pressure instead of each
         # running an independent pacer.
         self._upload_pacers = {}
+        self._download_pacers = {}
         self._upload_telemetry = {
             "queued_parts": 0,
             "acked_parts": 0,
@@ -565,6 +572,7 @@ class Client(Methods):
         # Idle-media-session reaper (wzgram parity).
         self.media_pool_reaper_task = None
         self.media_pool_reaper_event = asyncio.Event()
+        self._storage_saver_task = None
 
         self.update_state_machine = UpdateStateMachine(self)
         self._last_update_monotonic = time.monotonic()
@@ -728,6 +736,18 @@ class Client(Methods):
                 for dc_id, pacer in self._upload_pacers.items()
             },
         }
+
+    async def _storage_saver(self) -> None:
+        while True:
+            await asyncio.sleep(self.STORAGE_SAVE_INTERVAL)
+
+            try:
+                await self.storage.save()
+            except Exception:
+                log.exception(
+                    "Saving the storage failed, retrying in %s s",
+                    self.STORAGE_SAVE_INTERVAL,
+                )
 
     async def media_pool_reaper(self) -> None:
         """Close media sessions that have gone idle since their transfer ended."""
@@ -1321,19 +1341,36 @@ class Client(Methods):
         os.makedirs(directory, exist_ok=True) if not in_memory else None
         mcfn = re.sub("\\\\", "/", os.path.join(directory, file_name))
         temp_file_path = os.path.abspath(mcfn) + ".temp"
-        file = BytesIO() if in_memory else open(temp_file_path, "wb")
+        use_pwrite = not in_memory and file_size > 0
+        file = (
+            BytesIO()
+            if in_memory
+            else open(temp_file_path, "wb", buffering=0 if use_pwrite else 4 * 1024 * 1024)
+        )
         downloaded_bytes = 0
 
         try:
-            stream = self.get_file(
-                file_id, file_size, 0, 0, progress, progress_args
+            transfer = DownloadTransfer(
+                self,
+                file_id,
+                file_size=file_size,
+                limit=0,
+                offset=0,
+                progress=progress,
+                progress_args=progress_args,
+                file_fd=file.fileno() if use_pwrite else None,
             )
+            stream = transfer.stream()
             try:
                 async for chunk in stream:
-                    file.write(chunk)
-                    downloaded_bytes += len(chunk)
+                    if chunk:
+                        file.write(chunk)
+                        downloaded_bytes += len(chunk)
             finally:
                 await stream.aclose()
+
+            if transfer.bytes_written > 0:
+                downloaded_bytes = transfer.bytes_written
 
             if file_size > 0 and downloaded_bytes != file_size:
                 raise PartialDownloadError(
@@ -1489,6 +1526,39 @@ class Client(Methods):
             gate = gates[dc_id] = RequestGate(max_slots)
         return gate
 
+    def _get_download_pacer(
+        self,
+        dc_id: int,
+        *,
+        is_bot: bool,
+        is_premium: bool,
+    ) -> "AdaptiveBucket":
+        """Return the shared account/DC admission bucket for GetFile downloads."""
+        from pyrogram.streaming import AdaptiveBucket
+
+        pacers = self.__dict__.setdefault("_download_pacers", {})
+        pacer = pacers.get(dc_id)
+        if pacer is None:
+            if is_bot:
+                rate = int(os.environ.get("PYROBLACK_DOWNLOAD_RATE_BOT", 19))
+                ceiling = int(os.environ.get("PYROBLACK_DOWNLOAD_RATE_CEILING_BOT", 26))
+            elif is_premium:
+                rate = int(os.environ.get("PYROBLACK_DOWNLOAD_RATE_PREMIUM", 40))
+                ceiling = int(os.environ.get("PYROBLACK_DOWNLOAD_RATE_CEILING_PREMIUM", 80))
+            else:
+                rate = int(os.environ.get("PYROBLACK_DOWNLOAD_RATE_USER", 19))
+                ceiling = int(os.environ.get("PYROBLACK_DOWNLOAD_RATE_CEILING_USER", 26))
+            pacer = AdaptiveBucket(
+                rate=rate,
+                ceiling=max(rate, ceiling),
+                burst=6,
+                step=0.5,
+                backoff=0.85,
+                reactive=True,
+            )
+            pacers[dc_id] = pacer
+        return pacer
+
     async def get_file(
         self,
         file_id: FileId,
@@ -1499,6 +1569,7 @@ class Client(Methods):
         progress_args: tuple = (),
         chunk_size: int = 1024 * 1024,
         aux_sources: list | None = None,
+        file_fd: int | None = None,
     ) -> AsyncGenerator[bytes, None] | None:
         transfer = DownloadTransfer(
             self,
@@ -1510,6 +1581,7 @@ class Client(Methods):
             progress_args=progress_args,
             chunk_size=chunk_size,
             aux_sources=aux_sources,
+            file_fd=file_fd,
         )
         stream = transfer.stream()
         try:

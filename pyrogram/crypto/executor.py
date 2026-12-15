@@ -35,18 +35,19 @@ _crypto_pool = None
 
 
 def _has_native_mtproto() -> bool:
-    try:
-        import tgcrypto
+    for mod_name in ("warpcrypto", "tgcrypto"):
+        try:
+            mod = __import__(mod_name)
+            if hasattr(mod, "pack_message") and hasattr(mod, "unpack_message"):
+                return True
+        except ImportError:
+            continue
+    return False
 
-        return hasattr(tgcrypto, "pack_message") and hasattr(
-            tgcrypto,
-            "unpack_message",
-        )
-    except ImportError:
-        return False
 
-
-CRYPTO_WORKERS = max(1, (os.cpu_count() or 4)) if _has_native_mtproto() else 1
+CRYPTO_WORKERS = (
+    min(8, max(4, (os.cpu_count() or 2) * 2)) if _has_native_mtproto() else 1
+)
 
 
 def get_crypto_executor() -> ThreadPoolExecutor:

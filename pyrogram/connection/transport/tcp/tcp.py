@@ -210,6 +210,7 @@ class TCP:
                     asyncio.open_connection(
                         self.proxy.get("hostname"),
                         int(self.proxy.get("port")),
+                        limit=1024 * 1024,
                     ),
                     TCP.CONNECT_TIMEOUT,
                 )
@@ -233,7 +234,9 @@ class TCP:
                 raise TimeoutError(msg)
 
         if not using_mtproxy:
-            self.reader, self.writer = await asyncio.open_connection(sock=self.socket)
+            self.reader, self.writer = await asyncio.open_connection(
+                sock=self.socket, limit=1024 * 1024
+            )
 
         self.is_connected = True
 
@@ -282,9 +285,12 @@ class TCP:
         write under the same lock. Keeping the raw write separate prevents a
         subclass from deadlocking on the non-reentrant asyncio lock.
         """
+        await self._send_parts_unlocked(data)
+
+    async def _send_parts_unlocked(self, *parts: bytes) -> None:
         if self.web_carrier is not None:
             try:
-                await self.web_carrier.send(data)
+                await self.web_carrier.send(parts[0] if len(parts) == 1 else b"".join(parts))
             except Exception as e:
                 log.info("Send exception: %s %s", type(e).__name__, e)
                 raise OSError(e)
@@ -294,7 +300,10 @@ class TCP:
             raise OSError("Connection closed")
 
         try:
-            self.writer.write(data)
+            if len(parts) == 1:
+                self.writer.write(parts[0])
+            else:
+                self.writer.writelines(parts)
             await self.writer.drain()
         except Exception as e:
             log.info("Send exception: %s %s", type(e).__name__, e)
@@ -304,6 +313,10 @@ class TCP:
         async with self.lock:
             await self._send_unlocked(data)
 
+    async def send_parts(self, *parts: bytes) -> None:
+        async with self.lock:
+            await self._send_parts_unlocked(*parts)
+
     async def recv(self, length: int = 0):
         if length <= 0:
             return b""
@@ -311,28 +324,20 @@ class TCP:
         if self.web_carrier is not None:
             return await self.web_carrier.recv(length)
 
-        chunks = []
-        received = 0
+        try:
+            data = await asyncio.wait_for(
+                self.reader.readexactly(length),
+                TCP.TIMEOUT,
+            )
+        except asyncio.IncompleteReadError:
+            return None
+        except asyncio.TimeoutError:
+            if self.mid_message:
+                raise OSError("Connection desynchronised mid-message")
 
-        while received < length:
-            try:
-                chunk = await asyncio.wait_for(
-                    self.reader.read(length - received),
-                    TCP.TIMEOUT,
-                )
-            except asyncio.TimeoutError:
-                if received or self.mid_message:
-                    raise OSError("Connection desynchronised mid-message")
+            raise TimeoutError("Socket read timed out")
+        except OSError:
+            return None
 
-                raise TimeoutError("Socket read timed out")
-            except OSError:
-                return None
-
-            if not chunk:
-                return None
-
-            chunks.append(chunk)
-            received += len(chunk)
-            self.mid_message = True
-
-        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        self.mid_message = True
+        return data

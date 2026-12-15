@@ -32,6 +32,7 @@ import math
 import os
 import sys
 import time
+from collections import deque
 from collections.abc import AsyncGenerator
 from hashlib import md5
 from typing import BinaryIO, Callable
@@ -62,6 +63,25 @@ from pyrogram.streaming import (
 log = logging.getLogger(__name__)
 
 
+_pwrite = getattr(os, "pwrite", None)
+
+
+def write_at(fd: int, data: bytes, offset: int) -> None:
+    """Write *data* at *offset* without disturbing file descriptor position (wzgram)."""
+    view = memoryview(data)
+
+    if _pwrite is not None:
+        while view:
+            written = _pwrite(fd, view, offset)
+            view = view[written:]
+            offset += written
+        return
+
+    os.lseek(fd, offset, os.SEEK_SET)
+    while view:
+        view = view[os.write(fd, view) :]
+
+
 class DownloadTransfer:
     """Explicit owner of one download transfer's scheduler and worker state.
 
@@ -82,6 +102,7 @@ class DownloadTransfer:
         progress_args: tuple = (),
         chunk_size: int = 1024 * 1024,
         aux_sources: list | None = None,
+        file_fd: int | None = None,
     ) -> None:
         self.client = client
         self.file_id = file_id
@@ -92,6 +113,8 @@ class DownloadTransfer:
         self.progress_args = progress_args
         self.chunk_size = chunk_size
         self.aux_sources = aux_sources
+        self.file_fd = file_fd
+        self.bytes_written = 0
 
     async def stream(self) -> AsyncGenerator[bytes, None]:
         file_id = self.file_id
@@ -275,9 +298,22 @@ class DownloadTransfer:
 
                 if isinstance(r, raw.types.upload.File):
                     first_chunk = r.bytes
+                    first_len = len(first_chunk)
+                    use_write_at = (
+                        self.file_fd is not None
+                        and file_size > 0
+                        and offset == 0
+                        and limit == 0
+                    )
                     client._download_telemetry["fetched_chunks"] += 1
                     client._download_telemetry["yielded_chunks"] += 1
-                    yield first_chunk
+                    if use_write_at:
+                        write_at(self.file_fd, first_chunk, 0)
+                        self.bytes_written += first_len
+                        yield b""
+                    else:
+                        yield first_chunk
+                    first_chunk = None
                     await _rel(chunk_size)
                     current += 1
                     offset_bytes += chunk_size
@@ -289,8 +325,8 @@ class DownloadTransfer:
                     )
 
                     if (
-                        not first_chunk
-                        or len(first_chunk) < chunk_size
+                        not first_len
+                        or first_len < chunk_size
                         or current >= total
                     ):
                         return
@@ -330,12 +366,88 @@ class DownloadTransfer:
                                 return
                         return
 
+                    # Lightweight sliding-window deque fast-path (Kurigram) for
+                    # small files <= 10 MiB without aux lanes: avoids spinning up
+                    # an 8-session media pool for small media/documents.
+                    remaining_chunks = (
+                        math.ceil((file_size - offset_bytes) / chunk_size) or 1
+                    )
+                    if file_size <= 10 * 1024 * 1024 and not aux_sources:
+                        async def _fetch_small(part_off: int):
+                            await _acq(chunk_size)
+                            try:
+                                rr = await session.invoke(
+                                    raw.functions.upload.GetFile(
+                                        location=location,
+                                        offset=part_off,
+                                        limit=chunk_size,
+                                    ),
+                                    sleep_threshold=30,
+                                )
+                                if not isinstance(rr, raw.types.upload.File):
+                                    msg = f"unexpected {type(rr).__name__}"
+                                    raise TypeError(msg)
+                                return rr.bytes
+                            except BaseException:
+                                await _rel(chunk_size)
+                                raise
+
+                        pending = deque()
+                        next_off = offset_bytes
+                        end_off = min(
+                            offset_bytes + (total - current) * chunk_size,
+                            file_size,
+                        )
+                        try:
+                            while current < total and offset_bytes < end_off:
+                                while len(pending) < 4 and next_off < end_off:
+                                    pending.append(
+                                        asyncio.create_task(_fetch_small(next_off))
+                                    )
+                                    next_off += chunk_size
+                                if not pending:
+                                    break
+                                chunk = await pending.popleft()
+                                await _rel(chunk_size)
+                                if not chunk:
+                                    break
+                                client._download_telemetry["fetched_chunks"] += 1
+                                client._download_telemetry["yielded_chunks"] += 1
+                                if use_write_at:
+                                    write_at(self.file_fd, chunk, offset_bytes)
+                                    self.bytes_written += len(chunk)
+                                    yield b""
+                                else:
+                                    yield chunk
+                                current += 1
+                                offset_bytes += chunk_size
+                                await _report_progress(
+                                    min(offset_bytes, file_size), file_size
+                                )
+                                if len(chunk) < chunk_size or current >= total:
+                                    break
+                        finally:
+                            for pt in pending:
+                                if not pt.done():
+                                    pt.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                        return
+
                     # Parallel download (aria2c-style work queue) using the
                     # media-session pool. Ported from wzgram — this is the
                     # download-side twin of the persistent upload pool.
-                    n_parallel = min(
+                    pool_sessions = min(
                         client.DOWNLOAD_POOL_SIZE,
-                        math.ceil((file_size - offset_bytes) / chunk_size) or 1,
+                        remaining_chunks,
+                    )
+                    dl_workers_per_session = max(
+                        1,
+                        getattr(client, "DOWNLOAD_WORKERS_PER_SESSION", 2),
+                    )
+                    n_parallel = min(
+                        pool_sessions * dl_workers_per_session,
+                        remaining_chunks,
                     )
 
                     # Source lanes: (client, decoded FileId). Extra lanes
@@ -372,11 +484,12 @@ class DownloadTransfer:
                         first_lease_open = False
 
                     n_lanes = len(lane_fids)
-                    per_lane = max(1, math.ceil(n_parallel / n_lanes))
+                    per_lane_sessions = max(1, math.ceil(pool_sessions / n_lanes))
+                    per_lane_gate = max(1, math.ceil(n_parallel / n_lanes))
                     lanes = []
                     for lane_client, lane_fid in lane_fids:
                         lane_pool_task = await pool_leases.enter_async_context(
-                            lane_client._media_pool(lane_fid.dc_id, per_lane)
+                            lane_client._media_pool(lane_fid.dc_id, per_lane_sessions)
                         )
                         lane_pool = await lane_pool_task
                         lanes.append(
@@ -384,10 +497,15 @@ class DownloadTransfer:
                                 lane_client._file_location(lane_fid),
                                 lane_pool,
                                 lane_client._get_request_gate(
-                                    lane_fid.dc_id, per_lane
+                                    lane_fid.dc_id, per_lane_gate
                                 ),
                                 lane_client,
                                 lane_fid,
+                                lane_client._get_download_pacer(
+                                    lane_fid.dc_id,
+                                    is_bot=bool(getattr(lane_client.me, "is_bot", False)),
+                                    is_premium=bool(getattr(lane_client.me, "is_premium", False)),
+                                ),
                             )
                         )
 
@@ -400,6 +518,7 @@ class DownloadTransfer:
                         work.put_nowait(offset_bytes + i * chunk_size)
 
                     received = {}
+                    chunks_done = [0]
                     data_ready = asyncio.Event()
 
                     async def _tracked_worker(i: int) -> None:
@@ -410,10 +529,14 @@ class DownloadTransfer:
                             client._download_telemetry["active_workers"] -= 1
 
                     async def _worker(i: int) -> None:
-                        lane_location, lane_pool, lane_gate, lane_client, lane_fid = (
-                            lanes[i % n_lanes]
-                        )
-                        s = lane_pool[(i // n_lanes) % len(lane_pool)]
+                        (
+                            lane_location,
+                            lane_pool,
+                            lane_gate,
+                            lane_client,
+                            lane_fid,
+                            lane_pacer,
+                        ) = lanes[i % n_lanes]
                         while True:
                             try:
                                 off = work.get_nowait()
@@ -421,8 +544,14 @@ class DownloadTransfer:
                                 return
 
                             chunk_data = None
-                            slotted = await _acq_slot(off)
-                            budgeted = await _acq_chunk(off, chunk_size)
+                            if use_write_at:
+                                await buffer_slots.acquire()
+                                slotted = True
+                                await _acq(chunk_size)
+                                budgeted = True
+                            else:
+                                slotted = await _acq_slot(off)
+                                budgeted = await _acq_chunk(off, chunk_size)
 
                             async def _release_reservations() -> None:
                                 nonlocal budgeted, slotted
@@ -440,17 +569,26 @@ class DownloadTransfer:
                                     flood = False
                                     pressure = False
 
+                                    await lane_pacer.acquire()
                                     await lane_gate.acquire()
+                                    healthy_pool = [
+                                        sess
+                                        for sess in lane_pool
+                                        if sess.is_started.is_set() and not sess._closed
+                                    ] or lane_pool
+                                    active_sess = healthy_pool[
+                                        (attempt + (i // n_lanes)) % len(healthy_pool)
+                                    ]
                                     try:
                                         t0 = time.monotonic()
                                         request_reference = lane_fid.file_reference
-                                        rr = await s.invoke(
+                                        rr = await active_sess.invoke(
                                             raw.functions.upload.GetFile(
                                                 location=lane_location,
                                                 offset=off,
                                                 limit=chunk_size,
                                             ),
-                                            timeout=Session.MEDIA_WAIT_TIMEOUT,
+                                            timeout=min(15, Session.MEDIA_WAIT_TIMEOUT),
                                             sleep_threshold=0,
                                         )
                                         if not isinstance(
@@ -459,12 +597,25 @@ class DownloadTransfer:
                                             msg = f"unexpected {type(rr).__name__}"
                                             raise TypeError(msg)
                                         pressure = time.monotonic() - t0 > 1.5
+                                        lane_pacer.on_success()
                                     except (FloodWait, FloodPremiumWait) as e:
                                         flood = True
                                         flood_error = e
+                                        lane_pacer.on_flood()
                                         client._download_telemetry["flood_waits"] += 1
                                         if isinstance(e.value, (int, float)):
                                             client._download_telemetry["flood_wait_seconds"] += e.value
+                                    except (OSError, TimeoutError, asyncio.TimeoutError) as e:
+                                        if attempt == 4:
+                                            raise
+                                        log.warning(
+                                            "[%s] Retrying GetFile (offset %s, attempt %d/4): %s",
+                                            client.name,
+                                            off,
+                                            attempt + 1,
+                                            str(e)[:120],
+                                        )
+                                        continue
                                     except FileReferenceExpired as e:
                                         reference_error = e
                                     finally:
@@ -502,10 +653,16 @@ class DownloadTransfer:
                                         )
                                         await _release_reservations()
                                         await asyncio.sleep(wait)
-                                        slotted = await _acq_slot(off)
-                                        budgeted = await _acq_chunk(
-                                            off, chunk_size
-                                        )
+                                        if use_write_at:
+                                            await buffer_slots.acquire()
+                                            slotted = True
+                                            await _acq(chunk_size)
+                                            budgeted = True
+                                        else:
+                                            slotted = await _acq_slot(off)
+                                            budgeted = await _acq_chunk(
+                                                off, chunk_size
+                                            )
                                         continue
 
                                     chunk_data = rr.bytes
@@ -515,11 +672,22 @@ class DownloadTransfer:
                                 raise
 
                             client._download_telemetry["fetched_chunks"] += 1
-                            received[off] = (chunk_data, budgeted, slotted)
-                            data_ready.set()
-
-                            if len(chunk_data) < chunk_size:
-                                return
+                            if use_write_at:
+                                write_at(self.file_fd, chunk_data, off)
+                                written_len = len(chunk_data)
+                                self.bytes_written += written_len
+                                chunks_done[0] += 1
+                                client._download_telemetry["yielded_chunks"] += 1
+                                chunk_data = None
+                                await _release_reservations()
+                                data_ready.set()
+                                if written_len < chunk_size:
+                                    return
+                            else:
+                                received[off] = (chunk_data, budgeted, slotted)
+                                data_ready.set()
+                                if len(chunk_data) < chunk_size:
+                                    return
 
                     tasks = []
                     for i in range(n_parallel):
@@ -528,6 +696,46 @@ class DownloadTransfer:
                         tasks.append(task)
 
                     try:
+                        if use_write_at:
+                            last_reported_chunks = -1
+                            while chunks_done[0] < chunks_needed:
+                                for t in tasks:
+                                    if t.done():
+                                        if t.cancelled():
+                                            continue
+                                        exc = t.exception()
+                                        if exc and not isinstance(
+                                            exc, asyncio.CancelledError
+                                        ):
+                                            client._download_telemetry["worker_failures"] += 1
+                                            raise DownloadWorkerError(
+                                                f"parallel download worker failed terminally: {exc}"
+                                            ) from exc
+                                if (
+                                    chunks_done[0] < chunks_needed
+                                    and all(t.done() for t in tasks)
+                                ):
+                                    raise DownloadWorkerError(
+                                        "download workers stopped before all chunks completed "
+                                        f"({chunks_done[0]}/{chunks_needed})"
+                                    )
+                                if chunks_done[0] != last_reported_chunks:
+                                    last_reported_chunks = chunks_done[0]
+                                    await _report_progress(
+                                        min(self.bytes_written, file_size),
+                                        file_size,
+                                    )
+                                    yield b""
+                                    if chunks_done[0] >= chunks_needed:
+                                        break
+                                with contextlib.suppress(asyncio.TimeoutError):
+                                    await asyncio.wait_for(data_ready.wait(), timeout=0.25)
+                                data_ready.clear()
+                            await _report_progress(
+                                min(self.bytes_written, file_size), file_size
+                            )
+                            yield b""
+                            return
                         while current < total:
                             while offset_bytes not in received:
                                 for t in tasks:
@@ -692,24 +900,24 @@ class DownloadTransfer:
 
 
 
-PART_SIZE = 512 * 1024
-# Upload workers run two in-flight parts per media session (wzgram model): each
-# session is a dedicated TCP connection, and per-connection shaping — not CPU —
-# is what bounds one link. Throughput scales with session count.
-WORKERS_PER_SESSION = 2
-POOL_SIZE = 20
-MAX_RETRIES = 16
-STALL_TIMEOUT = 900
-READ_BUFFER = 4 * 1024 * 1024
-MAX_BATCH = 4 * 1024 * 1024
-PACER_BURST = 16
-
-
 def _env_int(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, default))
     except (TypeError, ValueError):
         return default
+
+
+PART_SIZE = 512 * 1024
+# Upload workers run multiple in-flight parts per media session: each
+# session is a dedicated TCP connection, and per-connection shaping — not CPU —
+# is what bounds one link. Throughput scales with session and pipeline depth.
+WORKERS_PER_SESSION = _env_int("PYROBLACK_UPLOAD_WORKERS_PER_SESSION", 3)
+POOL_SIZE = 24
+MAX_RETRIES = 16
+STALL_TIMEOUT = 900
+READ_BUFFER = 8 * 1024 * 1024
+MAX_BATCH = 8 * 1024 * 1024
+PACER_BURST = 32
 
 
 async def _stop_workers(
@@ -954,9 +1162,11 @@ class UploadTransfer:
             # hammering saveFilePart without one just earns FloodWaits, which
             # cost more throughput than the pacer does.
             pool_cap = max(1, math.ceil((file_total_parts - file_part) / 2))
-            if is_bot:
+            if file_size <= 4 * 1024 * 1024 and not is_missing_part:
+                pool_size = 1
+            elif is_bot:
                 pool_size = min(
-                    _env_int("PYROBLACK_UPLOAD_POOL_BOT", 8), POOL_SIZE, pool_cap
+                    _env_int("PYROBLACK_UPLOAD_POOL_BOT", 12), POOL_SIZE, pool_cap
                 )
             elif is_premium:
                 pool_size = min(
@@ -1099,11 +1309,13 @@ class UploadTransfer:
                         if _paced:
                             await _pacer.acquire()
 
-                        await budget.acquire()
-
                         while True:
                             try:
                                 await asyncio.wait_for(queue.put(rpc), timeout=30)
+                                if batch_slots > 0:
+                                    batch_slots -= 1
+                                else:
+                                    await budget.acquire()
                                 client._upload_telemetry["queued_parts"] += 1
                                 _stalled_since = 0.0
                                 break

@@ -43,8 +43,8 @@ class SaveFile:
     ) -> AdaptiveBucket:
         """Return the shared account/DC admission bucket for uploads."""
         if is_bot:
-            rate = _env_int("PYROBLACK_UPLOAD_RATE_BOT", 32)
-            ceiling = _env_int("PYROBLACK_UPLOAD_RATE_CEILING_BOT", 64)
+            rate = _env_int("PYROBLACK_UPLOAD_RATE_BOT", 44)
+            ceiling = _env_int("PYROBLACK_UPLOAD_RATE_CEILING_BOT", 110)
         elif is_premium:
             rate = _env_int("PYROBLACK_UPLOAD_RATE_PREMIUM", 300)
             ceiling = _env_int("PYROBLACK_UPLOAD_RATE_CEILING_PREMIUM", 400)
@@ -58,7 +58,8 @@ class SaveFile:
                 rate=rate,
                 ceiling=max(rate, ceiling),
                 burst=PACER_BURST,
-                step=1.0,
+                step=2.0,
+                backoff=0.78,
             )
             self._upload_pacers[dc_id] = pacer
         return pacer

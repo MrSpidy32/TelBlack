@@ -128,6 +128,44 @@ def _bind_warpcrypto():
     return ige256_encrypt, ige256_decrypt, ctr256_encrypt, ctr256_decrypt, xor
 
 
+def _bind_kuricrypt():
+    global BACKEND
+    import kuricrypt
+
+    def ige256_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+        return kuricrypt.ige256_encrypt(data, key, iv)
+
+    def ige256_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+        return kuricrypt.ige256_decrypt(data, key, iv)
+
+    def ctr256_encrypt(
+        data: bytes,
+        key: bytes,
+        iv: bytearray,
+        state: bytearray | None = None,
+    ) -> bytes:
+        return kuricrypt.ctr256_encrypt(data, key, iv, state or bytearray(1))
+
+    def ctr256_decrypt(
+        data: bytes,
+        key: bytes,
+        iv: bytearray,
+        state: bytearray | None = None,
+    ) -> bytes:
+        return kuricrypt.ctr256_decrypt(data, key, iv, state or bytearray(1))
+
+    def xor(a: bytes, b: bytes) -> bytes:
+        return int.to_bytes(
+            int.from_bytes(a, "big") ^ int.from_bytes(b, "big"),
+            len(a),
+            "big",
+        )
+
+    BACKEND = "kuricrypt"
+    log.info("Using Kuricrypt (AES speedup)")
+    return ige256_encrypt, ige256_decrypt, ctr256_encrypt, ctr256_decrypt, xor
+
+
 def _bind_pyaes():
     global BACKEND
     import pyaes
@@ -220,10 +258,12 @@ def _bind_requested_backend():
     requested = os.environ.get("PYROBLACK_CRYPTO_BACKEND", "auto").strip().lower()
 
     if requested in ("auto", ""):
-        try:
-            return _bind_tgcrypto()
-        except ImportError:
-            return _bind_pyaes()
+        for binder in (_bind_warpcrypto, _bind_tgcrypto, _bind_kuricrypt):
+            try:
+                return binder()
+            except ImportError:
+                continue
+        return _bind_pyaes()
 
     if requested in ("tgcrypto", "native", "fast"):
         return _bind_tgcrypto()
@@ -231,11 +271,14 @@ def _bind_requested_backend():
     if requested in ("warpcrypto", "warp"):
         return _bind_warpcrypto()
 
+    if requested in ("kuricrypt", "kuri"):
+        return _bind_kuricrypt()
+
     if requested in ("pyaes", "python", "pure-python"):
         return _bind_pyaes()
 
     msg = (
-        "PYROBLACK_CRYPTO_BACKEND must be one of auto, tgcrypto, warpcrypto, or pyaes; "
+        "PYROBLACK_CRYPTO_BACKEND must be one of auto, tgcrypto, warpcrypto, kuricrypt, or pyaes; "
         f"got {requested!r}"
     )
     raise ValueError(msg)

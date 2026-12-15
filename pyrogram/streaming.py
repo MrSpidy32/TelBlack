@@ -134,7 +134,7 @@ class RequestGate:
     def __init__(
         self,
         max_slots: int,
-        cooldown_s: float = 30.0,
+        cooldown_s: float = 25.0,
         increase_every: int = 8,
         pressure_threshold_s: float = 1.5,
     ) -> None:
@@ -302,18 +302,28 @@ class AdaptiveBucket(TokenBucket):
         ceiling: float,
         burst: float | None = None,
         floor: float = 1.0,
-        step: float = 0.5,
-        backoff: float = 0.85,
+        step: float = 2.0,
+        backoff: float = 0.78,
+        reactive: bool = False,
     ) -> None:
         super().__init__(rate, burst)
         self._ceiling = ceiling
         self._floor = floor
         self._step = step
         self._backoff = backoff
+        self._reactive = reactive
+        self._engaged = not reactive
         self._last_up = time.monotonic()
         self._last_down = 0.0
 
+    async def acquire(self, tokens: float = 1.0) -> None:
+        if not self._engaged:
+            return
+        await super().acquire(tokens)
+
     def on_success(self) -> None:
+        if not self._engaged:
+            return
         now = time.monotonic()
         if now - self._last_up >= 1.0 and now - self._last_down >= 2.0:
             self._last_up = now
@@ -321,6 +331,12 @@ class AdaptiveBucket(TokenBucket):
 
     def on_flood(self) -> None:
         now = time.monotonic()
+        if not self._engaged:
+            self._engaged = True
+            self._last_down = now
+            self._last_up = now
+            self._tokens = min(self._burst, self._tokens)
+            return
         if now - self._last_down >= 1.0:
             self._last_down = now
             self._last_up = now

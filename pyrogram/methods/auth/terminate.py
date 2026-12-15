@@ -21,6 +21,7 @@
 #  along with Pyroblack.  If not, see <http://www.gnu.org/licenses/>.
 
 import asyncio
+import contextlib
 import logging
 
 import pyrogram
@@ -64,6 +65,12 @@ class Terminate:
             if self.takeout_id:
                 await self.invoke(raw.functions.account.FinishTakeoutSession())
                 log.info("Takeout session %s finished", self.takeout_id)
+
+            if self._storage_saver_task is not None:
+                self._storage_saver_task.cancel()
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await self._storage_saver_task
+                self._storage_saver_task = None
 
             await self.storage.save()
             await self.dispatcher.stop(clear_handlers=clear_handlers)

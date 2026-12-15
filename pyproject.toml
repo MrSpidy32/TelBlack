@@ -1,8 +1,8 @@
 [project]
-name = "pyroblack"
+name = "TelBlack"
 dynamic = ["version"]
-description = "Pyrogram, but black. Elegant, modern and asynchronous Telegram MTProto API framework in Python for users and bots"
-authors = [{ name = "eyMarv", email = "eyMarv07@gmail.com" }]
+description = "TelBlack: High-throughput asynchronous Telegram MTProto API framework in Python (hybrid of PyroBlack, wzgram, and Kurigram)"
+authors = [{ name = "eyMarv", email = "eyMarv07@gmail.com" }, { name = "Dan", email = "dan@pyrogram.org" }]
 dependencies = ["aiosqlite-black>=0.21.0", "pyaes==1.6.1", "pysocks==1.7.1", "pymediainfo-pyroblack>=6.1.1,<7.0.0"]
 readme = "README.md"
 license = "LGPL-3.0-or-later"
@@ -39,10 +39,8 @@ path = "pyrogram/__init__.py"
 [tool.hatch.build.hooks.custom]
 
 [project.urls]
-Tracker = "https://github.com/eyMarv/pyroblack/issues"
-Community = "https://t.me/OpenFileZ"
-Source = "https://github.com/eyMarv/pyroblack"
-Documentation = "https://eyMarv.github.io/pyroblack-docs"
+Source = "https://github.com/MrSpidy32/TelBlack"
+Tracker = "https://github.com/MrSpidy32/TelBlack/issues"
 
 [build-system]
 requires = ["hatchling"]
@@ -107,8 +105,8 @@ warp = [
 ]
 
 fast = [
-    # Official pyroblack speedup: TgCrypto-pyroblack
-    # (pack_message/unpack_message + AES).
+    # TelBlack hybrid speedups: warpcrypto (primary), TgCrypto-pyroblack, uvloop
+    "warpcrypto>=2.0.8",
     "TgCrypto-pyroblack>=1.3.0",
     "uvloop>0.18.0,<=0.22.1; sys_platform == 'darwin' or sys_platform == 'linux'",
 ]

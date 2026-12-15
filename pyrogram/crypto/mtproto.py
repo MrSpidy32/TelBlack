@@ -60,16 +60,18 @@ if _requested_backend in ("warpcrypto", "warp"):
 elif _requested_backend in ("pyaes", "python", "pure-python"):
     _native = None
 else:
-    try:
-        import tgcrypto as _native  # type: ignore
-    except ImportError as e:
-        _native = None
-        _native_errors.append(e)
-        if _requested_backend in ("auto", ""):
-            try:
-                import warpcrypto as _native  # type: ignore
-            except ImportError:
-                _native = None
+    if _requested_backend in ("auto", ""):
+        try:
+            import warpcrypto as _native  # type: ignore
+        except ImportError as e:
+            _native = None
+            _native_errors.append(e)
+    if _native is None:
+        try:
+            import tgcrypto as _native  # type: ignore
+        except ImportError as e:
+            _native = None
+            _native_errors.append(e)
 
 if _native is not None and not (
     hasattr(_native, "pack_message") and hasattr(_native, "unpack_message")

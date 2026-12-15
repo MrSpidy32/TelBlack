@@ -1,68 +1,58 @@
-<p align="center">
-    <a href="https://github.com/eyMarv/pyroblack">
-        <img src="https://eyMarv.github.io/pyroblack-docs/main/_static/pyroblack.png" alt="pyroblack" width="128">
-    </a>
-    <br>
-    <b>Telegram MTProto API Framework for Python</b>
-    <br>
-    <a href="https://eyMarv.github.io/pyroblack-docs">
-        Documentation
-    </a>
-    •
-    <a href="https://github.com/eyMarv/pyroblack/issues">
-        Issues
-    </a>
-    •
-    <a href="https://t.me/OpenFileZ">
-        Support
-    </a>
-</p>
+## TelBlack
 
-## pyroblack
+> High-throughput, modern and asynchronous Telegram MTProto API framework in Python — combining the strongest transfer, crypto, and reliability engineering from **PyroBlack**, **wzgram**, and **Kurigram** (LGPL-3.0-or-later).
 
-> Elegant, modern and asynchronous Telegram MTProto API framework in Python for users and bots
+### What TelBlack Merges
 
-``` python
-from pyrogram import Client, filters
-
-app = Client("my_account")
-
-
-@app.on_message(filters.private)
-async def hello(client, message):
-    await message.reply("Hello from pyroblack!")
-
-
-app.run()
-```
-
-**pyroblack** is a modern, elegant and
-asynchronous [MTProto API](https://eyMarv.github.io/pyroblack-docs/topics/mtproto-vs-botapi)
-framework. It enables you to easily interact with the main Telegram API through a user account (custom client) or a bot
-identity (bot API alternative) using Python.
-
-> **v2.8.0+**: Rebuilt on a modern PyroTGFork base with a persistent media-session architecture, bounded transfer memory, and correctness-focused protocol hardening.
-
-### Key Features
-
-- **Ready**: Install pyroblack with pip and start building your applications right away.
-- **Easy**: Makes the Telegram API simple and intuitive, while still allowing advanced usages.
-- **Elegant**: Low-level details are abstracted and re-presented in a more convenient way.
-- **Fast**: Uses persistent media sessions, bounded parallel transfers, and optional native cryptography rather than relying on fixed speed claims.
-- **Type-hinted**: Types and methods are all type-hinted, enabling excellent editor support.
-- **Async**: Fully asynchronous (also usable synchronously if wanted, for convenience).
-- **Powerful**: Full access to Telegram's API to execute any official client action and more.
-- **Conversations**: Built-in pyromod support — listen, ask, and wait for messages/callbacks.
-- **Telethon compat**: Supports loading Telethon session strings via `is_telethon_string=True`.
+- **From `wzgram`**:
+  - `warpcrypto` native backend (`460.8 MiB/s` fused `pack_message`, `665.4 MiB/s` `ige256_encrypt`) with 4-worker crypto executor.
+  - Multi-worker-per-session TCP pipelining (`12×3 = 36` upload workers across 12 persistent sessions).
+  - Direct positional `os.pwrite` (`write_at`) disk writes for parallel file downloads, eliminating head-of-line RAM buffering.
+- **From `PyroBlack 3.1.0`**:
+  - `AdaptiveBucket` AIMD rate pacer (`44 → 110` parts/s for bots) and reactive `AdaptiveBucket` download protection.
+  - `RequestGate` FloodWait coalescing, `ByteBudget` / `ReadAhead` (`128` slots) bounded memory, and `aux_sources` multi-bot download sharding.
+  - Typed transfer telemetry (`client.upload_stats`, `client.download_stats`) and `UpdateStateMachine` gap recovery.
+  - DC-migration persistence fix in `sign_in_bot.py` (`server_address` / `port` updated on `UserMigrate`).
+- **From `Kurigram`**:
+  - Lightweight sliding-window `deque` fast-path for small downloads (`<= 10 MiB`) and single-session small uploads (`<= 4 MiB`).
+  - `kuricrypt` compatibility fallback (`warpcrypto → tgcrypto → kuricrypt → pyaes`).
+  - Periodic `STORAGE_SAVE_INTERVAL = 20` background SQLite commit task.
+- **Transport & I/O Optimizations**:
+  - Zero-copy `TCPAbridged.send_parts` (`writer.writelines`) avoiding `512 KiB` header+payload concatenations.
+  - C-level `StreamReader.readexactly` in `TCP.recv` with `1 MiB` reader buffer limits.
+  - `12×1` dedicated download sockets (zero intra-socket head-of-line blocking) with `15s` `GetFile` timeout + sibling-lane retry.
 
 ### Installing
 
-``` bash
-pip3 install -U pyroblack
+```bash
+pip install "git+https://github.com/MrSpidy32/TelBlack.git#egg=TelBlack[fast]"
 ```
 
-### Resources
+### Quick Start
 
-- Check out the docs at https://eyMarv.github.io/pyroblack-docs to learn more about pyroblack, get started right
-  away and discover more in-depth material for building your client applications.
-- Join the official group at https://t.me/OpenFileZ and stay tuned for news, updates and announcements.
+```python
+import asyncio
+import uvloop
+from pyrogram import Client
+
+uvloop.install()
+
+async def main():
+    async with Client("my_bot", api_id=12345, api_hash="...", bot_token="...") as app:
+        await app.send_document("me", "payload.bin")
+
+asyncio.run(main())
+```
+
+### Observed 1.9 GiB Benchmark (Bot Account, DC 1, Linux x86_64)
+
+| Build | Upload (`1.9 GiB`) | Download (`1.9 GiB`) | FloodWaits / Disconnects | Integrity |
+| :--- | :---: | :---: | :---: | :---: |
+| **TelBlack (optimal hybrid)** | **`17.07–17.42 MiB/s`** (`~112–114s`) | **`13.18 MiB/s`** (`147.6s`) | **`0` / `0`** | Exact SHA-256 |
+| PyroBlack `3.1.0` baseline | `10.70 MiB/s` (`181.8s`) | `14.55 MiB/s` (`133.7s`) | `0` / `0` | Exact SHA-256 |
+| `wzgram 3.1.7` baseline | `17.30 MiB/s` (`112.4s`) | `18.03 MiB/s` (`107.9s`) | `230` / `134` | Exact SHA-256 |
+| `Kurigram 2.2.28` baseline | `6.91 MiB/s` (`281.5s`) | `13.55 MiB/s` (`143.6s`) | `0` / `0` | Exact SHA-256 |
+
+### Credits & License
+
+Built upon **Pyrogram** (Dan), **PyroBlack** (eyMarv / irisXDR), **wzgram** (rjriajul / SilentDemonSD), and **Kurigram** (KurimuzonAkuma / Danipulok). Licensed under **LGPL-3.0-or-later** — see [COPYING](COPYING) and [COPYING.lesser](COPYING.lesser).

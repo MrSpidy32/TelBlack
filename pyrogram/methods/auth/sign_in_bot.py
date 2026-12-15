@@ -26,6 +26,7 @@ import pyrogram
 from pyrogram import raw, types
 from pyrogram.errors import UserMigrate
 from pyrogram.session import Auth, Session
+from pyrogram.session.internals import DataCenter
 
 log = logging.getLogger(__name__)
 
@@ -68,18 +69,26 @@ class SignInBot:
                 await self.session.stop()
 
                 await self.storage.dc_id(e.value)
+                test_mode = await self.storage.test_mode()
+                server_address, port = DataCenter(e.value, test_mode, self.ipv6, False)
+                if callable(getattr(self.storage, "server_address", None)):
+                    await self.storage.server_address(server_address)
+                if callable(getattr(self.storage, "port", None)):
+                    await self.storage.port(port)
                 await self.storage.auth_key(
                     await Auth(
                         self,
                         await self.storage.dc_id(),
-                        await self.storage.test_mode(),
+                        test_mode,
                     ).create(),
                 )
                 self.session = Session(
                     self,
                     await self.storage.dc_id(),
                     await self.storage.auth_key(),
-                    await self.storage.test_mode(),
+                    test_mode,
+                    server_address=server_address,
+                    port=port,
                 )
 
                 await self.session.start()

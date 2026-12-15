@@ -116,8 +116,8 @@ class Session:
     # Concurrent packet handlers per session and in-flight invokes per media
     # session — bounds memory and keeps one loaded lane from stacking an
     # unbounded number of pending requests.
-    MAX_INFLIGHT_PACKETS = int(os.environ.get("PYROBLACK_MAX_INFLIGHT_PACKETS", 16))
-    MAX_INFLIGHT_MEDIA = int(os.environ.get("PYROBLACK_MAX_INFLIGHT_MEDIA", 6))
+    MAX_INFLIGHT_PACKETS = int(os.environ.get("PYROBLACK_MAX_INFLIGHT_PACKETS", 32))
+    MAX_INFLIGHT_MEDIA = int(os.environ.get("PYROBLACK_MAX_INFLIGHT_MEDIA", 12))
     MAX_PENDING_UPDATES = int(os.environ.get("PYROBLACK_MAX_PENDING_UPDATES", 256))
     FUTURE_SALTS_COUNT = 64
     FUTURE_SALTS_THRESHOLD = 60
@@ -126,7 +126,7 @@ class Session:
     # flat ~100us while decrypting a small packet costs microseconds. Only used
     # when the native MTProto pack/unpack is available — the pure-Python IGE is
     # never allowed to stall the loop.
-    INLINE_CRYPTO_MAX = int(os.environ.get("PYROBLACK_INLINE_CRYPTO_MAX", 32 * 1024))
+    INLINE_CRYPTO_MAX = int(os.environ.get("PYROBLACK_INLINE_CRYPTO_MAX", 64 * 1024))
 
     # pyroblack <= 2.7.6 tuning knobs. ``start()`` now uses exponential backoff
     # instead of the fixed reconnect window these described, so RECONNECT_THRESHOLD
