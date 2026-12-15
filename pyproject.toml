@@ -78,7 +78,7 @@ packages = ["pyrogram"]
 [project.optional-dependencies]
 dev = [
     "keyring<=25.1.0",
-    "hatch<=1.7.0",
+    "hatch<=1.18.2",
     "twine<=4.0.2"
 ]
 
