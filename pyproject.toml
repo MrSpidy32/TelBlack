@@ -108,5 +108,5 @@ fast = [
     # TelBlack hybrid speedups: warpcrypto (primary), TgCrypto-pyroblack, uvloop
     "warpcrypto>=2.0.8",
     "TgCrypto-pyroblack>=1.3.0",
-    "uvloop>0.18.0,<=0.22.1; sys_platform == 'darwin' or sys_platform == 'linux'",
+    "uvloop>0.18.0,<=0.24.0; sys_platform == 'darwin' or sys_platform == 'linux'",
 ]
