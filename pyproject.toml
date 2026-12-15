@@ -79,7 +79,7 @@ packages = ["pyrogram"]
 dev = [
     "keyring<=25.1.0",
     "hatch<=1.7.0",
-    "twine<=4.0.2"
+    "twine<=7.0.0"
 ]
 
 docs = [
